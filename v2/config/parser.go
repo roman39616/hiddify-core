@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/hiddify/ray2sing/ray2sing"
 	"github.com/sagernet/sing-box/experimental/libbox"
@@ -386,6 +388,7 @@ func patchConfigStr(ctx context.Context, content []byte, name string, configOpt 
 func patchConfigOptions(ctx context.Context, options *option.Options, name string, configOpt *HiddifyOptions) (*option.Options, error) {
 	// dns outbounds were removed in sing-box 1.13; drop them instead of keeping invalid placeholders
 	options.Outbounds = slices.DeleteFunc(options.Outbounds, isDNSOutbound)
+	dropUnsafeOutbounds(options)
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[*option.Endpoint](2))
 	for _, base := range options.Endpoints {
 		out := base
@@ -408,6 +411,44 @@ func patchConfigOptions(ctx context.Context, options *option.Options, name strin
 
 	// fmt.Printf("%s\n", content)
 	return validateResult(ctx, options, name)
+}
+
+// dropUnsafeOutbounds removes the proxies a subscription should never offer: ones whose
+// traffic to the server can be read or forged (option.InsecureReason: plaintext, no or weak
+// cipher, TLS without verification and without a pinned certificate) and ones pointing at
+// this machine or the local network (option.ServerAddress). Groups, direct and other
+// non-server outbounds stay. A profile left with no outbound and no endpoint fails in
+// validateResult instead of connecting to nothing.
+func dropUnsafeOutbounds(options *option.Options) {
+	kept := options.Outbounds[:0]
+	for _, outbound := range options.Outbounds {
+		if option.InsecureReason(outbound.Options) != "" {
+			continue
+		}
+		if isLocalServerAddress(option.ServerAddress(outbound.Options)) {
+			continue
+		}
+		kept = append(kept, outbound)
+	}
+	options.Outbounds = kept
+}
+
+// isLocalServerAddress reports an address that is this machine or the local network:
+// loopback, private, link-local, unspecified or multicast IPs, and "localhost".
+func isLocalServerAddress(address string) bool {
+	if address == "" {
+		return false
+	}
+	if strings.EqualFold(address, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(address)
+	if err != nil {
+		return false // a domain name cannot be checked without resolving it
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast()
 }
 
 func validateResult(ctx context.Context, options *option.Options, name string) (*option.Options, error) {
