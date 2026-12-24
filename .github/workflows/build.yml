@@ -22,6 +22,11 @@ on:
         description: 'Release channel (dev or prod)'
         required: false
         default: 'dev'
+      upload-artifact:
+        type: boolean
+        description: 'Upload artifacts to draft release'
+        required: false
+        default: true
 env:
     REGISTRY_IMAGE: ghcr.io/hiddify/hiddify-core
 
