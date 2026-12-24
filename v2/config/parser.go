@@ -347,48 +347,30 @@ func numberSingboxDuplicates(lists ...[]any) {
 	}
 }
 
-// dedupOutboundTags removes duplicate proxy outbounds that share the same server address, port
-// and protocol, keeping only the first occurrence. It returns how many were removed.
-func dedupOutboundTags(outbounds []option.Outbound) ([]option.Outbound, int) {
-	seen := make(map[string]bool)
+// dedupOutbounds removes exact duplicate proxy outbounds (same type, server, credentials,
+// transport and TLS options; the tag is not part of the key), keeping the first occurrence.
+// It must run on the input before the selector/balancer groups are built: removing a node from
+// the built config would leave those groups pointing at a missing outbound (a FATAL at startup).
+func dedupOutbounds(outbounds []option.Outbound) ([]option.Outbound, int) {
+	seen := make(map[string]bool, len(outbounds))
 	kept := make([]option.Outbound, 0, len(outbounds))
 	removed := 0
 	for _, ob := range outbounds {
-		if ob.Type == C.TypeSelector || ob.Type == C.TypeURLTest || ob.Type == C.TypeBlock || ob.Type == C.TypeBalancer {
+		switch ob.Type {
+		case C.TypeSelector, C.TypeURLTest, C.TypeBlock, C.TypeBalancer, C.TypeDirect, C.TypeCustom, C.TypeDNS:
 			kept = append(kept, ob)
 			continue
 		}
-		if _, isDirect := ob.Options.(*option.DirectOutboundOptions); isDirect {
+		if strings.Contains(ob.Tag, "§hide§") {
 			kept = append(kept, ob)
 			continue
 		}
-		// build a key from server address + port + protocol
-		var server string
-		var port uint16
-		switch opts := ob.Options.(type) {
-		case *option.VLESSOutboundOptions:
-			server = opts.Server
-			port = opts.ServerPort
-		case *option.VMessOutboundOptions:
-			server = opts.Server
-			port = opts.ServerPort
-		case *option.TrojanOutboundOptions:
-			server = opts.Server
-			port = opts.ServerPort
-		case *option.ShadowsocksOutboundOptions:
-			server = opts.Server
-			port = opts.ServerPort
-		case *option.Hysteria2OutboundOptions:
-			server = opts.Server
-			port = opts.ServerPort
-		case *option.TUICOutboundOptions:
-			server = opts.Server
-			port = opts.ServerPort
-		default:
+		raw, err := json.Marshal(ob.Options)
+		if err != nil {
 			kept = append(kept, ob)
 			continue
 		}
-		key := fmt.Sprintf("%s:%d:%s", server, port, ob.Type)
+		key := ob.Type + "|" + string(raw)
 		if seen[key] {
 			removed++
 			continue

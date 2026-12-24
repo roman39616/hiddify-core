@@ -83,6 +83,11 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 		return nil, err
 	}
 	hopts = forTailnet(hopts, input)
+	// dedup: remove exact duplicate proxy outbounds from the input before the selector and
+	// balancer groups are built, so no group can reference a removed tag.
+	if !hopts.EnableFullConfig {
+		input.Outbounds, _ = dedupOutbounds(input.Outbounds)
+	}
 
 	var options option.Options
 	if hopts.EnableFullConfig {
@@ -110,8 +115,6 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	if err := setOutbounds(&options, input, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
-	// dedup: remove duplicate proxy outbounds (same server:port:protocol) before wrapping
-	options.Outbounds, _ = dedupOutboundTags(options.Outbounds)
 	// «Стесный режим» transport: wrap every TLS proxy outbound in WebSocket, gRPC or QUIC,
 	// after the outbounds are built so TLS settings are preserved.
 	wrapStealthTransports(&options, hopts)
