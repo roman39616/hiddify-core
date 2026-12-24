@@ -191,6 +191,17 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 		group := remoteGroup.Options.(*option.GroupDNSServerOptions)
 		group.Servers = append(group.Servers, server.Tag)
 	}
+	// «Стесный режим» auto-DoH fallback: add Quad9 beside Cloudflare/Google/RethinkDNS so the
+	// ISP's resolver is bypassed when it does not resolve proxy addresses.
+	if opt.Stealth.DNSHttps {
+		server, err := getDNSServerOptions(DNSRemoteViaProfileTag+"-quad9", "https://dns.quad9.net/dns-query", viaProfileResolver, OutboundSelectTag)
+		if err != nil {
+			return err
+		}
+		remoteMembers = append(remoteMembers, *server)
+		group := remoteGroup.Options.(*option.GroupDNSServerOptions)
+		group.Servers = append(group.Servers, server.Tag)
+	}
 	directGroup, directMembers, err := getDNSGroupOptions(DNSMultiDirectTag, *direct_dns, opt.DirectDnsAddress, DNSLocalTag, false, func(address string) string {
 		if strings.HasPrefix(address, "udp://") {
 			return ""

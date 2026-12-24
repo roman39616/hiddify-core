@@ -96,6 +96,11 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 
 	setLog(&options, hopts)
 	setCertificateStore(&options, input, hopts)
+	// «Стесный режим»: strict forcing — uTLS (never the system/Schannel engine), TLS fragment,
+	// mixed-case SNI, padding, spoofed SNI and method; stealth-dns-https → remote DoH DNS.
+	// Must run before setOutbounds, which reads UseSystemTLSEngine and TLSTricks for engine
+	// choice and spoofing, and before setDns for the remote DNS address.
+	prepareStealth(hopts)
 	if err := setInbound(&options, hopts); err != nil {
 		return nil, err
 	}
@@ -105,6 +110,9 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	if err := setOutbounds(&options, input, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
+	// «Стесный режим» transport: wrap every TLS proxy outbound in WebSocket or gRPC over TLS,
+	// after the outbounds are built so TLS settings are preserved.
+	wrapStealthTransports(&options, hopts)
 	if err := setDns(&options, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
@@ -1490,4 +1498,83 @@ func isPlainDirect(out option.Outbound) bool {
 		return true
 	}
 	return !direct.TLSFragment.Enabled && direct.FinalMask.IsEmpty()
+}
+
+// boolPtr returns a pointer to b, for setting *bool fields.
+func boolPtr(b bool) *bool { return &b }
+
+// prepareStealth applies the "Стесный режим" preset strict before outbounds are built:
+// force uTLS (never Schannel/system TLS), enable TLS fragmentation, mixed-case SNI, padding,
+// and a spoofed SNI (default www.cloudflare.com) with the wrong-sequence method. When
+// stealth-dns-https is on, force the remote DNS to a DoH endpoint with fallback servers.
+func prepareStealth(hopts *HiddifyOptions) {
+	switch hopts.Stealth.Preset {
+	case "strict":
+		hopts.UseSystemTLSEngine = boolPtr(false)
+		hopts.TLSTricks.EnableFragment = true
+		hopts.TLSTricks.MixedSNICase = true
+		hopts.TLSTricks.EnablePadding = true
+		if hopts.TLSTricks.SpoofSNI == "" {
+			hopts.TLSTricks.SpoofSNI = "www.cloudflare.com"
+		}
+		if hopts.TLSTricks.SpoofMethod == "" {
+			hopts.TLSTricks.SpoofMethod = "wrong-sequence"
+		}
+	}
+	if hopts.Stealth.DNSHttps {
+		hopts.RemoteDnsAddress = "https://1.1.1.1/dns-query"
+	}
+}
+
+// wrapStealthTransports wraps every TLS proxy outbound in the stealth transport (WebSocket or
+// gRPC) over TLS, preserving the outbound's TLS settings (server name, fingerprint, reality).
+// The original transport (TCP, ...) is replaced by the obfuscating one so the ISP sees WebSocket
+// or gRPC traffic to an allowed-looking server instead of a raw proxy handshake.
+func wrapStealthTransports(options *option.Options, hopts *HiddifyOptions) {
+	switch hopts.Stealth.Transport {
+	case C.V2RayTransportTypeWebsocket:
+		for i := range options.Outbounds {
+			ob := &options.Outbounds[i]
+			transport := outboundTransport(*ob)
+			if transport == nil {
+				continue
+			}
+			wrapper, ok := ob.Options.(option.OutboundTLSOptionsWrapper)
+			if !ok {
+				continue
+			}
+			tls := wrapper.TakeOutboundTLSOptions()
+			if tls == nil || !tls.Enabled {
+				continue
+			}
+			*transport = option.V2RayTransportOptions{
+				Type: C.V2RayTransportTypeWebsocket,
+				WebsocketOptions: option.V2RayWebsocketOptions{
+					Path: "/",
+				},
+			}
+		}
+	case C.V2RayTransportTypeGRPC:
+		for i := range options.Outbounds {
+			ob := &options.Outbounds[i]
+			transport := outboundTransport(*ob)
+			if transport == nil {
+				continue
+			}
+			wrapper, ok := ob.Options.(option.OutboundTLSOptionsWrapper)
+			if !ok {
+				continue
+			}
+			tls := wrapper.TakeOutboundTLSOptions()
+			if tls == nil || !tls.Enabled {
+				continue
+			}
+			*transport = option.V2RayTransportOptions{
+				Type: C.V2RayTransportTypeGRPC,
+				GRPCOptions: option.V2RayGRPCOptions{
+					ServiceName: "",
+				},
+			}
+		}
+	}
 }

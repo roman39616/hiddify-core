@@ -95,6 +95,9 @@ type HiddifyOptions struct {
 	URLTestOptions
 	RouteOptions
 	ChainOptions
+	// Stealth holds the "Стесный режим" obfuscation settings the app sends as stealth.* in the
+	// settings JSON. They are overridable per profile/subscription.
+	Stealth StealthOptions `json:"stealth,omitempty" overridable:"true"`
 }
 
 type DNSOptions struct {
@@ -239,6 +242,25 @@ type TLSTricks struct {
 	// SpoofMethod is how the server is made to drop the fake ClientHello: wrong-sequence,
 	// wrong-checksum, wrong-ack, wrong-md5 or wrong-timestamp.
 	SpoofMethod string `json:"spoof-method,omitempty" overridable:"true"`
+}
+
+// Stealth holds the "Стесный режим" obfuscation settings. The app sends them as stealth.* in the
+// settings JSON: stealth-preset (off/strict), stealth-transport (none/websocket/grpc),
+// stealth-dns-https, stealth-auto-cycle, stealth-tls-cycle-index.
+type StealthOptions struct {
+	// Preset is "off" or "strict". Strict forces uTLS (never the system engine), TLS fragmentation,
+	// mixed-case SNI, padding, a spoofed SNI (default www.cloudflare.com) and the wrong-sequence
+	// spoof method.
+	Preset string `json:"stealth-preset,omitempty" overridable:"true"`
+	// Transport wraps every proxy outbound in this transport over TLS: "none", "websocket" or "grpc".
+	Transport string `json:"stealth-transport,omitempty" overridable:"true"`
+	// DNSHttps forces the remote DNS to a DoH endpoint (Cloudflare/Google/Quad9) when the ISP's
+	// resolver does not resolve proxy addresses.
+	DNSHttps bool `json:"stealth-dns-https,omitempty" overridable:"true"`
+	// AutoCycle lets the app try TLS trick combinations one at a time after a connection drop.
+	AutoCycle bool `json:"stealth-auto-cycle,omitempty" overridable:"true"`
+	// TLSCycleIndex is the current TLS trick combination index the app cycles through.
+	TLSCycleIndex int `json:"stealth-tls-cycle-index,omitempty" overridable:"true"`
 }
 
 type MuxOptions struct {
