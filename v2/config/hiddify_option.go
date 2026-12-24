@@ -245,14 +245,14 @@ type TLSTricks struct {
 }
 
 // Stealth holds the "Стесный режим" obfuscation settings. The app sends them as stealth.* in the
-// settings JSON: stealth-preset (off/strict), stealth-transport (none/websocket/grpc),
+// settings JSON: stealth-preset (off/strict), stealth-transport (none/websocket/grpc/quic),
 // stealth-dns-https, stealth-auto-cycle, stealth-tls-cycle-index.
 type StealthOptions struct {
 	// Preset is "off" or "strict". Strict forces uTLS (never the system engine), TLS fragmentation,
 	// mixed-case SNI, padding, a spoofed SNI (default www.cloudflare.com) and the wrong-sequence
 	// spoof method.
 	Preset string `json:"stealth-preset,omitempty" overridable:"true"`
-	// Transport wraps every proxy outbound in this transport over TLS: "none", "websocket" or "grpc".
+	// Transport wraps every proxy outbound in this transport over TLS: "none", "websocket", "grpc" or "quic".
 	Transport string `json:"stealth-transport,omitempty" overridable:"true"`
 	// DNSHttps forces the remote DNS to a DoH endpoint (Cloudflare/Google/Quad9) when the ISP's
 	// resolver does not resolve proxy addresses.
@@ -261,6 +261,11 @@ type StealthOptions struct {
 	AutoCycle bool `json:"stealth-auto-cycle,omitempty" overridable:"true"`
 	// TLSCycleIndex is the current TLS trick combination index the app cycles through.
 	TLSCycleIndex int `json:"stealth-tls-cycle-index,omitempty" overridable:"true"`
+	// MultiHop chains N arbitrary proxies in sequence (each one's detour is the previous one).
+	// 0 or 1 means no chaining. Tags are taken from the profile in order.
+	MultiHop int `json:"stealth-multi-hop,omitempty" overridable:"true"`
+	// URLTestWorkers is how many proxies the core URL-tests at once (0 keeps the core default).
+	URLTestWorkers int `json:"stealth-url-test-workers,omitempty" overridable:"true"`
 }
 
 type MuxOptions struct {

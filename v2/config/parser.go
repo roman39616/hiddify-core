@@ -14,6 +14,7 @@ import (
 
 	"github.com/hiddify/ray2sing/ray2sing"
 	"github.com/sagernet/sing-box/experimental/libbox"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/batch"
 	SJ "github.com/sagernet/sing/common/json"
@@ -344,6 +345,58 @@ func numberSingboxDuplicates(lists ...[]any) {
 			}
 		}
 	}
+}
+
+// dedupOutboundTags removes duplicate proxy outbounds that share the same server address, port
+// and protocol, keeping only the first occurrence. It returns how many were removed.
+func dedupOutboundTags(outbounds []option.Outbound) ([]option.Outbound, int) {
+	seen := make(map[string]bool)
+	kept := make([]option.Outbound, 0, len(outbounds))
+	removed := 0
+	for _, ob := range outbounds {
+		if ob.Type == C.TypeSelector || ob.Type == C.TypeURLTest || ob.Type == C.TypeBlock || ob.Type == C.TypeBalancer {
+			kept = append(kept, ob)
+			continue
+		}
+		if _, isDirect := ob.Options.(*option.DirectOutboundOptions); isDirect {
+			kept = append(kept, ob)
+			continue
+		}
+		// build a key from server address + port + protocol
+		var server string
+		var port uint16
+		switch opts := ob.Options.(type) {
+		case *option.VLESSOutboundOptions:
+			server = opts.Server
+			port = opts.ServerPort
+		case *option.VMessOutboundOptions:
+			server = opts.Server
+			port = opts.ServerPort
+		case *option.TrojanOutboundOptions:
+			server = opts.Server
+			port = opts.ServerPort
+		case *option.ShadowsocksOutboundOptions:
+			server = opts.Server
+			port = opts.ServerPort
+		case *option.Hysteria2OutboundOptions:
+			server = opts.Server
+			port = opts.ServerPort
+		case *option.TUICOutboundOptions:
+			server = opts.Server
+			port = opts.ServerPort
+		default:
+			kept = append(kept, ob)
+			continue
+		}
+		key := fmt.Sprintf("%s:%d:%s", server, port, ob.Type)
+		if seen[key] {
+			removed++
+			continue
+		}
+		seen[key] = true
+		kept = append(kept, ob)
+	}
+	return kept, removed
 }
 
 // numberClashDuplicates numbers the repeated names of Clash proxies and proxy groups (see

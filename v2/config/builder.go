@@ -110,9 +110,13 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	if err := setOutbounds(&options, input, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
-	// «Стесный режим» transport: wrap every TLS proxy outbound in WebSocket or gRPC over TLS,
+	// dedup: remove duplicate proxy outbounds (same server:port:protocol) before wrapping
+	options.Outbounds, _ = dedupOutboundTags(options.Outbounds)
+	// «Стесный режим» transport: wrap every TLS proxy outbound in WebSocket, gRPC or QUIC,
 	// after the outbounds are built so TLS settings are preserved.
 	wrapStealthTransports(&options, hopts)
+	// «Стесный режим» multi-hop: chain N arbitrary proxies (each detours to the previous).
+	applyStealthMultiHop(&options, hopts)
 	if err := setDns(&options, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
@@ -1575,6 +1579,83 @@ func wrapStealthTransports(options *option.Options, hopts *HiddifyOptions) {
 					ServiceName: "",
 				},
 			}
+		}
+	case C.V2RayTransportTypeQUIC:
+		for i := range options.Outbounds {
+			ob := &options.Outbounds[i]
+			transport := outboundTransport(*ob)
+			if transport == nil {
+				continue
+			}
+			wrapper, ok := ob.Options.(option.OutboundTLSOptionsWrapper)
+			if !ok {
+				continue
+			}
+			tls := wrapper.TakeOutboundTLSOptions()
+			if tls == nil || !tls.Enabled {
+				continue
+			}
+			*transport = option.V2RayTransportOptions{
+				Type: C.V2RayTransportTypeQUIC,
+				QUICOptions: option.V2RayQUICOptions{},
+			}
+		}
+	}
+}
+
+// applyStealthMultiHop chains up to [hopts.Stealth.MultiHop] arbitrary proxies in sequence:
+// each outbound's dialer detour is set to the previous proxy's tag, so traffic flows
+// proxy1 → proxy2 → proxy3 → internet. Only proxies with their own TLS are chained;
+// proxies already behind a detour (chain hop, transport) are left alone.
+func applyStealthMultiHop(options *option.Options, hopts *HiddifyOptions) {
+	n := hopts.Stealth.MultiHop
+	if n < 2 {
+		return
+	}
+	// collect chainable proxy outbound tags in config order
+	var tags []string
+	for _, ob := range options.Outbounds {
+		if ob.Type == C.TypeSelector || ob.Type == C.TypeURLTest || ob.Type == C.TypeBlock || ob.Type == C.TypeBalancer {
+			continue
+		}
+		if _, isDirect := ob.Options.(*option.DirectOutboundOptions); isDirect {
+			continue
+		}
+		wrapper, ok := ob.Options.(option.OutboundTLSOptionsWrapper)
+		if !ok {
+			continue
+		}
+		tls := wrapper.TakeOutboundTLSOptions()
+		if tls == nil || !tls.Enabled {
+			continue
+		}
+		if strings.Contains(ob.Tag, "§hide§") {
+			continue
+		}
+		tags = append(tags, ob.Tag)
+		if len(tags) >= n {
+			break
+		}
+	}
+	if len(tags) < 2 {
+		return
+	}
+	// chain: tags[0] is the first proxy (no detour), tags[1] detours to tags[0], etc.
+	for i := 1; i < len(tags); i++ {
+		for j := range options.Outbounds {
+			if options.Outbounds[j].Tag != tags[i] {
+				continue
+			}
+			wrapper, ok := options.Outbounds[j].Options.(option.DialerOptionsWrapper)
+			if !ok {
+				continue
+			}
+			dialer := wrapper.TakeDialerOptions()
+			if dialer.Detour != "" {
+				continue // already has a detour (e.g. WARP hop), don't override
+			}
+			dialer.Detour = tags[i-1]
+			wrapper.ReplaceDialerOptions(dialer)
 		}
 	}
 }
