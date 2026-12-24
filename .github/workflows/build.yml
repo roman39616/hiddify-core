@@ -11,6 +11,17 @@ on:
       channel:
         type: string
         default: "dev"
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        description: 'Version to embed (e.g. v6.1.1-dev1)'
+        required: true
+      channel:
+        type: string
+        description: 'Release channel (dev or prod)'
+        required: false
+        default: 'dev'
 env:
     REGISTRY_IMAGE: ghcr.io/hiddify/hiddify-core
 
