@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	sync "sync"
 	"time"
@@ -118,7 +119,11 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	// «Стесный режим» transport: wrap every TLS proxy outbound in WebSocket, gRPC or QUIC,
 	// after the outbounds are built so TLS settings are preserved.
 	wrapStealthTransports(&options, hopts)
-	// «Стесный режим» multi-hop: chain N arbitrary proxies (each detours to the previous).
+	// «Стесный режим» CDN bypass: Cloudflare-fronted proxies dial a Cloudflare edge IP/port,
+	// keeping the SNI and Host of the original domain.
+	applyStealthCDNBypass(&options, hopts)
+	// «Стесный режим» multi-hop: chain N arbitrary proxies (each detours to the previous), or an
+	// explicit entry → exit pair.
 	applyStealthMultiHop(&options, hopts)
 	if err := setDns(&options, hopts, &staticIPs); err != nil {
 		return nil, err
@@ -1511,9 +1516,10 @@ func isPlainDirect(out option.Outbound) bool {
 func boolPtr(b bool) *bool { return &b }
 
 // prepareStealth applies the "Стесный режим" preset strict before outbounds are built:
-// force uTLS (never Schannel/system TLS), enable TLS fragmentation, mixed-case SNI, padding,
-// and a spoofed SNI (default www.cloudflare.com) with the wrong-sequence method. When
-// stealth-dns-https is on, force the remote DNS to a DoH endpoint with fallback servers.
+// force uTLS (never Schannel/system TLS) with a browser fingerprint, enable TLS fragmentation,
+// mixed-case SNI and padding with the wrong-sequence spoof method default. An SNI spoof is only
+// used when set explicitly: it needs raw packets (administrator/root), so strict no longer fills
+// in a default. When stealth-dns-https is on, force the remote DNS to a DoH endpoint.
 func prepareStealth(hopts *HiddifyOptions) {
 	switch hopts.Stealth.Preset {
 	case "strict":
@@ -1521,8 +1527,8 @@ func prepareStealth(hopts *HiddifyOptions) {
 		hopts.TLSTricks.EnableFragment = true
 		hopts.TLSTricks.MixedSNICase = true
 		hopts.TLSTricks.EnablePadding = true
-		if hopts.TLSTricks.SpoofSNI == "" {
-			hopts.TLSTricks.SpoofSNI = "www.cloudflare.com"
+		if strings.TrimSpace(hopts.Stealth.TLSFingerprint) == "" {
+			hopts.Stealth.TLSFingerprint = "chrome"
 		}
 		if hopts.TLSTricks.SpoofMethod == "" {
 			hopts.TLSTricks.SpoofMethod = "wrong-sequence"
@@ -1606,11 +1612,18 @@ func wrapStealthTransports(options *option.Options, hopts *HiddifyOptions) {
 	}
 }
 
-// applyStealthMultiHop chains up to [hopts.Stealth.MultiHop] arbitrary proxies in sequence:
+// applyStealthMultiHop chains proxies in sequence through their dialer detour. An explicit
+// entry → exit pair (MultiHopIn / MultiHopOut) wins when both name valid distinct proxies;
+// otherwise up to [hopts.Stealth.MultiHop] arbitrary TLS proxies are chained in config order:
 // each outbound's dialer detour is set to the previous proxy's tag, so traffic flows
-// proxy1 → proxy2 → proxy3 → internet. Only proxies with their own TLS are chained;
-// proxies already behind a detour (chain hop, transport) are left alone.
+// proxy1 → proxy2 → proxy3 → internet. Only proxies with their own TLS are chained in the
+// count-based mode; proxies already behind a detour (chain hop, transport) are left alone.
 func applyStealthMultiHop(options *option.Options, hopts *HiddifyOptions) {
+	inTag := strings.TrimSpace(hopts.Stealth.MultiHopIn)
+	outTag := strings.TrimSpace(hopts.Stealth.MultiHopOut)
+	if inTag != "" && outTag != "" && inTag != outTag && applyStealthTwoHop(options, inTag, outTag) {
+		return
+	}
 	n := hopts.Stealth.MultiHop
 	if n < 2 {
 		return
@@ -1660,5 +1673,204 @@ func applyStealthMultiHop(options *option.Options, hopts *HiddifyOptions) {
 			dialer.Detour = tags[i-1]
 			wrapper.ReplaceDialerOptions(dialer)
 		}
+	}
+}
+
+// applyStealthTwoHop sets the exit proxy's dialer detour to the entry proxy, so the exit dials
+// through the entry and the traffic leaves from the exit's server. Both tags must name distinct
+// proxy outbounds of this config; the exit must not already have a detour. Returns whether the
+// chain was applied.
+func applyStealthTwoHop(options *option.Options, entryTag, exitTag string) bool {
+	entry := findStealthChainProxy(options, entryTag)
+	exit := findStealthChainProxy(options, exitTag)
+	if entry == nil || exit == nil {
+		return false
+	}
+	wrapper, ok := exit.Options.(option.DialerOptionsWrapper)
+	if !ok {
+		return false
+	}
+	dialer := wrapper.TakeDialerOptions()
+	if dialer.Detour != "" {
+		// already behind another hop (chain, WARP, another stealth chain): do not override
+		return false
+	}
+	dialer.Detour = entryTag
+	wrapper.ReplaceDialerOptions(dialer)
+	// the exit no longer owns its TCP connection to the server, so a raw-packet SNI spoof would
+	// make sing-box fail every dial ('underlying conn is not *net.TCPConn')
+	clearOutboundTLSSpoof(exit)
+	return true
+}
+
+func findStealthChainProxy(options *option.Options, tag string) *option.Outbound {
+	for i := range options.Outbounds {
+		ob := &options.Outbounds[i]
+		if ob.Tag != tag {
+			continue
+		}
+		if !isStealthChainProxy(*ob) {
+			return nil
+		}
+		return ob
+	}
+	return nil
+}
+
+func isStealthChainProxy(ob option.Outbound) bool {
+	switch ob.Type {
+	case C.TypeSelector, C.TypeURLTest, C.TypeBalancer, C.TypeBlock, C.TypeDirect, C.TypeCustom, C.TypeDNS:
+		return false
+	}
+	if strings.Contains(ob.Tag, "§hide§") {
+		return false
+	}
+	if _, ok := ob.Options.(option.DialerOptionsWrapper); !ok {
+		return false
+	}
+	serverWrapper, ok := ob.Options.(option.ServerOptionsWrapper)
+	if !ok {
+		return false
+	}
+	return strings.TrimSpace(serverWrapper.TakeServerOptions().Server) != ""
+}
+
+// clearOutboundTLSSpoof removes the SNI spoof from an outbound that now dials through a detour.
+func clearOutboundTLSSpoof(ob *option.Outbound) {
+	wrapper, ok := ob.Options.(option.OutboundTLSOptionsWrapper)
+	if !ok {
+		return
+	}
+	if tls := wrapper.TakeOutboundTLSOptions(); tls != nil {
+		tls.Spoof = ""
+		tls.SpoofMethod = ""
+	}
+	if transport := outboundTransport(*ob); transport != nil && transport.Type == C.V2RayTransportTypeXHTTP && transport.XHTTPOptions.Download != nil {
+		if dl := transport.XHTTPOptions.Download.TakeOutboundTLSOptions(); dl != nil {
+			dl.Spoof = ""
+			dl.SpoofMethod = ""
+		}
+	}
+}
+
+// applyStealthCDNBypass replaces a Cloudflare-fronted proxy address (a Cloudflare domain or one of
+// its IP ranges) with a Cloudflare edge IP and port, keeping the TLS SNI and the transport Host.
+// The edge IP and port rotate with stealth-tls-cycle-index, so a new attempt picks a different
+// edge without changing the server tag.
+func applyStealthCDNBypass(options *option.Options, hopts *HiddifyOptions) {
+	if !hopts.Stealth.CDNBypass {
+		return
+	}
+	cycle := hopts.Stealth.TLSCycleIndex
+	if cycle < 0 {
+		cycle = 0
+	}
+	cfPorts := []uint16{443, 8443, 2053, 2083, 2087, 2096}
+	port := cfPorts[uint(cycle)%uint(len(cfPorts))]
+	for i := range options.Outbounds {
+		ob := &options.Outbounds[i]
+		if ob.Type != C.TypeVLESS && ob.Type != C.TypeVMess && ob.Type != C.TypeTrojan {
+			continue
+		}
+		tlsWrapper, ok := ob.Options.(option.OutboundTLSOptionsWrapper)
+		if !ok {
+			continue
+		}
+		tls := tlsWrapper.TakeOutboundTLSOptions()
+		if tls == nil || !tls.Enabled {
+			continue
+		}
+		if isOutboundReality(*ob) || slices.Contains(tls.ALPN, "h3") {
+			continue
+		}
+		transport := outboundTransport(*ob)
+		if transport != nil {
+			switch transport.Type {
+			case C.V2RayTransportTypeQUIC, C.V2RayTransportTypeKCP, C.V2RayTransportTypeKCPAlias, C.V2RayTransportTypeXDrive:
+				continue
+			}
+		}
+		serverWrapper, ok := ob.Options.(option.ServerOptionsWrapper)
+		if !ok {
+			continue
+		}
+		server := serverWrapper.TakeServerOptions()
+		host := strings.TrimSpace(server.Server)
+		if host == "" || !isCloudflareAddress(host) {
+			continue
+		}
+		// keep the original domain as the TLS SNI, so the edge sees the right name
+		if net.ParseIP(host) == nil && tls.ServerName == "" {
+			tls.ServerName = host
+		}
+		ip := cfEdgeIPs[uint(cycle)%uint(len(cfEdgeIPs))]
+		server.Server = ip
+		server.ServerPort = port
+		serverWrapper.ReplaceServerOptions(server)
+		setStealthTransportHost(transport, host)
+	}
+}
+
+// cfEdgeIPs are Cloudflare edge IPs used for CDN bypass.
+var cfEdgeIPs = []string{
+	"104.16.0.1", "104.17.0.1", "104.18.0.1", "172.64.0.1", "162.159.0.1",
+	"188.114.96.1", "141.101.64.1", "108.162.192.1", "173.245.48.1", "103.21.244.1",
+	"131.0.72.1",
+}
+
+// isCloudflareAddress reports whether host is a Cloudflare domain suffix or a Cloudflare IP range.
+func isCloudflareAddress(host string) bool {
+	host = strings.ToLower(host)
+	for _, suffix := range cfDomains {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		for _, cidr := range cfIPRanges {
+			_, net, err := net.ParseCIDR(cidr)
+			if err == nil && net.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cfDomains are the domain suffixes Cloudflare fronts.
+var cfDomains = []string{
+	"cloudflare.com", "cloudflare.net", "workers.dev", "pages.dev",
+	"trycloudflare.com", "cfargotunnel.com", "cloudflareclient.com",
+}
+
+// cfIPRanges are Cloudflare's IP ranges (a subset, enough to recognise fronted addresses).
+var cfIPRanges = []string{
+	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+	"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "162.159.0.0/16",
+	"172.64.0.0/13", "131.0.72.0/22",
+}
+
+// setStealthTransportHost keeps the transport's Host / authority pointing at the original domain,
+// so Cloudflare's edge sees the right name even though the dial destination is an edge IP.
+func setStealthTransportHost(transport *option.V2RayTransportOptions, host string) {
+	if transport == nil {
+		return
+	}
+	switch transport.Type {
+	case C.V2RayTransportTypeWebsocket:
+		if transport.WebsocketOptions.Headers == nil {
+			transport.WebsocketOptions.Headers = badoption.HTTPHeader{}
+		}
+		transport.WebsocketOptions.Headers["Host"] = badoption.Listable[string]{host}
+	case C.V2RayTransportTypeHTTPUpgrade:
+		transport.HTTPUpgradeOptions.Host = host
+	case C.V2RayTransportTypeXHTTP:
+		transport.XHTTPOptions.Host = host
+		if download := transport.XHTTPOptions.Download; download != nil && download.Host == "" {
+			download.Host = host
+		}
+	case C.V2RayTransportTypeHTTP:
+		transport.HTTPOptions.Host = append(transport.HTTPOptions.Host, host)
 	}
 }

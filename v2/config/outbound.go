@@ -2,6 +2,9 @@ package config
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -25,10 +28,7 @@ func patchOutboundMux(base option.Outbound, configOpt HiddifyOptions, obj outbou
 }
 
 func patchOutboundTLSTricks(base option.Outbound, configOpt HiddifyOptions) option.Outbound {
-	if base.Type == C.TypeSelector || base.Type == C.TypeURLTest || base.Type == C.TypeBlock {
-		return base
-	}
-	if isOutboundReality(base) {
+	if base.Type == C.TypeSelector || base.Type == C.TypeURLTest || base.Type == C.TypeBlock || base.Type == C.TypeBalancer {
 		return base
 	}
 
@@ -53,32 +53,25 @@ func patchOutboundTLSTricks(base option.Outbound, configOpt HiddifyOptions) opti
 		}
 	}
 
-	// Outbound options are pointers, from the parser's registry and from ray2sing alike. Matching
-	// the value types never found a transport, so the fragment and mixed-case SNI settings were
-	// skipped for every VLESS, VMess and Trojan outbound.
-	var transport *option.V2RayTransportOptions
-	switch opts := base.Options.(type) {
-	case *option.VLESSOutboundOptions:
-		transport = opts.Transport
-	case *option.TrojanOutboundOptions:
-		transport = opts.Transport
-	case *option.VMessOutboundOptions:
-		transport = opts.Transport
-	}
-
 	if base.Type == C.TypeDirect {
 		return patchOutboundFragment(base, configOpt)
 	}
 
-	if tls == nil || !tls.Enabled || transport == nil {
+	// The tricks shape the TLS ClientHello of a TLS-over-TCP proxy. Anything without TLS (plain
+	// direct, Shadowsocks, ...) is left alone, and so are REALITY (its own ClientHello), QUIC and
+	// HTTP/3 (no TCP stream to fragment) and the UDP/QUIC protocols (Hysteria, TUIC, ...).
+	if !tlsEngineProtocols[base.Type] || tls == nil || !tls.Enabled {
 		return base
 	}
-
-	switch transport.Type {
-	case C.V2RayTransportTypeWebsocket, C.V2RayTransportTypeGRPC, C.V2RayTransportTypeHTTPUpgrade, C.V2RayTransportTypeXHTTP, C.V2RayTransportTypeHTTP:
-		// fragment applies to TLS ClientHello on these transports
-	default:
+	if isOutboundReality(base) || slices.Contains(tls.ALPN, "h3") {
 		return base
+	}
+	transport := outboundTransport(base)
+	if transport != nil {
+		switch transport.Type {
+		case C.V2RayTransportTypeQUIC, C.V2RayTransportTypeKCP, C.V2RayTransportTypeKCPAlias, C.V2RayTransportTypeXDrive:
+			return base
+		}
 	}
 
 	base = patchOutboundFragment(base, configOpt)
@@ -87,6 +80,16 @@ func patchOutboundTLSTricks(base option.Outbound, configOpt HiddifyOptions) opti
 		tls.TLSTricks = &option.TLSTricksOptions{}
 	}
 	tls.TLSTricks.MixedCaseSNI = tls.TLSTricks.MixedCaseSNI || configOpt.TLSTricks.MixedSNICase
+
+	// uTLS fingerprint: replaces the system TLS engine and any fingerprint a link set, so the
+	// ClientHello is the browser's the user chose (Chrome, Firefox, Safari, iOS, Android, Edge).
+	if fp := strings.ToLower(strings.TrimSpace(configOpt.Stealth.TLSFingerprint)); isKnownUTLSFingerprint(fp) {
+		tls.Engine = ""
+		tls.UTLS = &option.OutboundUTLSOptions{
+			Enabled:     true,
+			Fingerprint: fp,
+		}
+	}
 
 	if false && configOpt.TLSTricks.EnablePadding {
 		tls.TLSTricks.PaddingMode = "random"
@@ -108,6 +111,15 @@ func patchOutboundTLSTricks(base option.Outbound, configOpt HiddifyOptions) opti
 	return base
 }
 
+// isKnownUTLSFingerprint reports whether fp is one of the uTLS fingerprints the app offers.
+func isKnownUTLSFingerprint(fp string) bool {
+	switch fp {
+	case "chrome", "firefox", "safari", "ios", "android", "edge":
+		return true
+	}
+	return false
+}
+
 func patchOutboundFragment(base option.Outbound, configOpt HiddifyOptions) option.Outbound {
 	if configOpt.TLSTricks.EnableFragment {
 		if opts, ok := base.Options.(option.DialerOptionsWrapper); ok {
@@ -119,6 +131,7 @@ func patchOutboundFragment(base option.Outbound, configOpt HiddifyOptions) optio
 					Size:    configOpt.TLSTricks.FragmentSize,
 					Sleep:   configOpt.TLSTricks.FragmentSleep,
 				}
+				dialer.TLSFragment.Method, dialer.TLSFragment.Range = tlsFragmentMethod(configOpt.TLSTricks.FragmentPackets)
 			}
 			opts.ReplaceDialerOptions(dialer)
 		}
@@ -127,24 +140,43 @@ func patchOutboundFragment(base option.Outbound, configOpt HiddifyOptions) optio
 	return base
 }
 
-func isOutboundReality(base option.Outbound) bool {
-	// this function checks reality status ONLY FOR VLESS.
-	// Some other protocols can also use reality, but it's discouraged as stated in the reality document
-	if base.Type != C.TypeVLESS {
+// tlsFragmentMethod maps the app's fragment-packets choice onto the dialer's TLS fragment
+// settings. "tlshello" (or empty) fragments the ClientHello; a packet range such as "1-3" uses
+// the range method, which requires a non-empty Range (otherwise withTLSFragment rejects it). An
+// unrecognized value falls back to tlshello so an imported settings file cannot break the config.
+func tlsFragmentMethod(packets string) (method string, packetRange string) {
+	p := strings.ToLower(strings.TrimSpace(packets))
+	switch p {
+	case "", "tlshello", "tls_hello":
+		return "tlshello", ""
+	case "range":
+		return "range", "1-3"
+	}
+	if isFragmentPacketRange(p) {
+		return "range", p
+	}
+	return "tlshello", ""
+}
+
+func isFragmentPacketRange(value string) bool {
+	parts := strings.Split(value, "-")
+	if len(parts) != 2 {
 		return false
 	}
+	from, err1 := strconv.Atoi(parts[0])
+	to, err2 := strconv.Atoi(parts[1])
+	return err1 == nil && err2 == nil && from >= 1 && to >= from
+}
+
+func isOutboundReality(base option.Outbound) bool {
+	// REALITY can wrap any protocol's TLS; check the TLS options whatever the outbound type.
 	var tls *option.OutboundTLSOptions
 	if tlsopt, ok := base.Options.(option.OutboundTLSOptionsWrapper); ok {
 		tls = tlsopt.TakeOutboundTLSOptions()
 	}
-
-	if tls == nil || !tls.Enabled {
+	if tls == nil || !tls.Enabled || tls.Reality == nil {
 		return false
 	}
-	if tls.Reality == nil {
-		return false
-	}
-
 	return tls.Reality.Enabled
 }
 

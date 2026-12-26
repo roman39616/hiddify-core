@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	reflect "reflect"
 	"strconv"
@@ -230,9 +231,12 @@ type RouteOptions struct {
 
 type TLSTricks struct {
 	EnableFragment bool   `json:"enable-fragment,omitempty" overridable:"true"`
-	FragmentSize   string `json:"fragment-size,omitempty" overridable:"true"`
-	FragmentSleep  string `json:"fragment-sleep,omitempty" overridable:"true"`
-	MixedSNICase   bool   `json:"mixed-sni-case,omitempty" overridable:"true"`
+	// FragmentPackets selects what the fragment mask splits: "tlshello" (the default, the
+	// ClientHello), or a packet range such as "1-2", "1-3" (Xray's fragment range method).
+	FragmentPackets string `json:"fragment-packets,omitempty" overridable:"true"`
+	FragmentSize    string `json:"fragment-size,omitempty" overridable:"true"`
+	FragmentSleep   string `json:"fragment-sleep,omitempty" overridable:"true"`
+	MixedSNICase    bool   `json:"mixed-sni-case,omitempty" overridable:"true"`
 	EnablePadding  bool   `json:"enable-padding,omitempty" overridable:"true"`
 	PaddingSize    string `json:"padding-size,omitempty" overridable:"true"`
 	// SpoofSNI sends a fake ClientHello with this (allowed) server name before the real one, on
@@ -244,13 +248,15 @@ type TLSTricks struct {
 	SpoofMethod string `json:"spoof-method,omitempty" overridable:"true"`
 }
 
-// Stealth holds the "Стесный режим" obfuscation settings. The app sends them as stealth.* in the
-// settings JSON: stealth-preset (off/strict), stealth-transport (none/websocket/grpc/quic),
-// stealth-dns-https, stealth-auto-cycle, stealth-tls-cycle-index.
+// Stealth holds the "Стесный режим" obfuscation settings. The app sends them as flat top-level
+// stealth-* keys in the settings JSON (UnmarshalJSON below accepts both that and the nested
+// "stealth" object): stealth-preset (off/strict), stealth-transport (none/websocket/grpc/quic),
+// stealth-dns-https, stealth-auto-cycle, stealth-tls-cycle-index, stealth-tls-fingerprint,
+// stealth-multi-hop, stealth-multi-hop-in, stealth-multi-hop-out, stealth-cdn-bypass.
 type StealthOptions struct {
 	// Preset is "off" or "strict". Strict forces uTLS (never the system engine), TLS fragmentation,
-	// mixed-case SNI, padding, a spoofed SNI (default www.cloudflare.com) and the wrong-sequence
-	// spoof method.
+	// mixed-case SNI and padding, and keeps the wrong-sequence spoof method default. An SNI spoof
+	// is only used when set explicitly (it needs raw packets / administrator rights).
 	Preset string `json:"stealth-preset,omitempty" overridable:"true"`
 	// Transport wraps every proxy outbound in this transport over TLS: "none", "websocket", "grpc" or "quic".
 	Transport string `json:"stealth-transport,omitempty" overridable:"true"`
@@ -261,11 +267,50 @@ type StealthOptions struct {
 	AutoCycle bool `json:"stealth-auto-cycle,omitempty" overridable:"true"`
 	// TLSCycleIndex is the current TLS trick combination index the app cycles through.
 	TLSCycleIndex int `json:"stealth-tls-cycle-index,omitempty" overridable:"true"`
+	// TLSFingerprint is the uTLS fingerprint for ordinary TLS-over-TCP proxies: chrome, firefox,
+	// safari, ios, android or edge. Empty keeps the core's default (Chrome).
+	TLSFingerprint string `json:"stealth-tls-fingerprint,omitempty" overridable:"true"`
 	// MultiHop chains N arbitrary proxies in sequence (each one's detour is the previous one).
 	// 0 or 1 means no chaining. Tags are taken from the profile in order.
 	MultiHop int `json:"stealth-multi-hop,omitempty" overridable:"true"`
+	// MultiHopIn and MultiHopOut name an explicit two-hop chain: traffic goes through the entry
+	// proxy (MultiHopIn) to the exit proxy (MultiHopOut). When both name valid distinct proxies
+	// they take precedence over MultiHop.
+	MultiHopIn  string `json:"stealth-multi-hop-in,omitempty" overridable:"true"`
+	MultiHopOut string `json:"stealth-multi-hop-out,omitempty" overridable:"true"`
+	// CDNBypass replaces a Cloudflare-fronted proxy address (a Cloudflare domain or one of its
+	// IP ranges) with a Cloudflare edge IP and port, keeping the TLS SNI and transport Host.
+	CDNBypass bool `json:"stealth-cdn-bypass,omitempty" overridable:"true"`
 	// URLTestWorkers is how many proxies the core URL-tests at once (0 keeps the core default).
 	URLTestWorkers int `json:"stealth-url-test-workers,omitempty" overridable:"true"`
+}
+
+// UnmarshalJSON accepts the app's flat stealth-* keys at the top level of the settings JSON as
+// well as the nested "stealth" object. Decoding into the existing value keeps the defaults of
+// DefaultHiddifyOptions for every field the JSON does not mention.
+func (o *HiddifyOptions) UnmarshalJSON(data []byte) error {
+	type plain HiddifyOptions
+	if err := json.Unmarshal(data, (*plain)(o)); err != nil {
+		return err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return err
+	}
+	flat := make(map[string]json.RawMessage)
+	for key, value := range top {
+		if strings.HasPrefix(key, "stealth-") {
+			flat[key] = value
+		}
+	}
+	if len(flat) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(flat)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(encoded, &o.Stealth)
 }
 
 type MuxOptions struct {
